@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Reconnaissance externe PASSIVE d'un domaine (surface d'attaque / OSINT),
     SANS aucune action offensive ni dégât. Vérifie la conformité e-mail
@@ -48,18 +48,32 @@ param(
     [string[]]$DkimSelectors = @('default','google','selector1','selector2','k1','k2','mail','dkim','s1','s2','smtp','mandrill','mxvault','zoho','everlytickey1','pm','fm1'),
     [switch]$IncludePortScan,
     [int]$MaxSubdomains = 150,
-    [string]$OutputPath = (Join-Path ([Environment]::GetFolderPath('Desktop')) `
-        ("Recon_Externe_{0}_{1}.xlsx" -f ($Domain -replace '[^a-zA-Z0-9]','_'), (Get-Date -Format 'dd-MM-yyyy_HHmm')))
+    [string]$OutputPath
 )
 $ErrorActionPreference = 'Continue'
 $Author = 'Valérian DUFOUR / Claude'
+
+# Le défaut d'OutputPath dépend de $Domain : il doit être calculé APRES le binding
+# des paramètres (une valeur par défaut ne peut pas référencer un autre paramètre).
+if ([string]::IsNullOrWhiteSpace($OutputPath)) {
+    $desktop = [Environment]::GetFolderPath('Desktop')
+    if ([string]::IsNullOrWhiteSpace($desktop)) { $desktop = (Get-Location).Path }
+    $OutputPath = Join-Path $desktop ("Recon_Externe_{0}_{1}.xlsx" -f ($Domain -replace '[^a-zA-Z0-9]','_'), (Get-Date -Format 'dd-MM-yyyy_HHmm'))
+}
+
 function Write-Step { param($m) Write-Host "[+] $m" -ForegroundColor Cyan }
 if (-not (Get-Command Resolve-DnsName -ErrorAction SilentlyContinue)) { throw "Resolve-DnsName requis (Windows PowerShell)." }
 if (-not (Get-Module -ListAvailable -Name ImportExcel)) {
-    Write-Step "Installation d'ImportExcel..."; try { Install-Module ImportExcel -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop } catch { throw "Install-Module ImportExcel -Scope CurrentUser" }
+    Write-Step "Installation d'ImportExcel..."
+    try {
+        if (-not (Get-PackageProvider -Name NuGet -ErrorAction SilentlyContinue)) {
+            Install-PackageProvider -Name NuGet -Scope CurrentUser -Force -ErrorAction Stop | Out-Null
+        }
+        Install-Module ImportExcel -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
+    } catch { throw "Impossible d'installer ImportExcel. Lancez : Install-Module ImportExcel -Scope CurrentUser" }
 }
 Import-Module ImportExcel -ErrorAction Stop
-try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls11 } catch {}
 
 $findings = New-Object System.Collections.Generic.List[object]
 function Add-Finding { param([string]$Sev,[string]$Cat,[string]$Constat,[string]$Detail,[string]$Reco)
@@ -85,7 +99,7 @@ foreach ($t in 'A','AAAA','MX','NS','SOA','TXT','CAA') {
             default { "$r" }
         }
         if ($val) { $dnsRows.Add([PSCustomObject]@{ 'Type'=$t; 'Valeur'="$val" }) }
-        if ($t -in 'A','AAAA' -and $r.IPAddress) { [void]$ipSet.Add($r.IPAddress) }
+        if (($t -eq 'A' -or $t -eq 'AAAA') -and $r.IPAddress) { [void]$ipSet.Add($r.IPAddress) }
     }
 }
 # IP des MX
@@ -93,7 +107,7 @@ $mxHosts = @((DnsGet $Domain 'MX') | ForEach-Object { $_.NameExchange } | Where-
 foreach ($mx in $mxHosts) { foreach ($r in (DnsGet $mx 'A')) { if ($r.IPAddress) { [void]$ipSet.Add($r.IPAddress) } } }
 # DNSSEC
 $dnssec = @(DnsGet $Domain 'DNSKEY').Count -gt 0
-$dnsRows.Add([PSCustomObject]@{ 'Type'='DNSSEC'; 'Valeur'=(if($dnssec){'Signé (DNSKEY présent)'}else{'Non signé'}) })
+$dnsRows.Add([PSCustomObject]@{ 'Type'='DNSSEC'; 'Valeur'=$(if ($dnssec) {'Signé (DNSKEY présent)'} else {'Non signé'}) })
 if (-not $dnssec) { Add-Finding 'Moyen' 'DNS' 'DNSSEC non activé' 'Aucun DNSKEY publié' 'Activer DNSSEC pour protéger l''intégrité DNS' }
 
 # ==========================================================================
@@ -134,11 +148,11 @@ if ($dmarc) {
 } else { $mail.Add([PSCustomObject]@{ 'Contrôle'='DMARC'; 'État'='ABSENT'; 'Valeur'='' }); Add-Finding 'Critique' 'E-mail' 'DMARC absent — usurpation possible' 'Aucun enregistrement _dmarc' 'Publier un DMARC (p=reject à terme)' }
 # MTA-STS / TLS-RPT / BIMI
 $mtasts = (DnsTxt "_mta-sts.$Domain") | Where-Object { $_ -match 'v=STSv1' } | Select-Object -First 1
-$mail.Add([PSCustomObject]@{ 'Contrôle'='MTA-STS'; 'État'=(if($mtasts){'Présent'}else{'Absent'}); 'Valeur'="$mtasts" })
+$mail.Add([PSCustomObject]@{ 'Contrôle'='MTA-STS'; 'État'=$(if ($mtasts) {'Présent'} else {'Absent'}); 'Valeur'="$mtasts" })
 $tlsrpt = (DnsTxt "_smtp._tls.$Domain") | Where-Object { $_ -match 'v=TLSRPTv1' } | Select-Object -First 1
-$mail.Add([PSCustomObject]@{ 'Contrôle'='TLS-RPT'; 'État'=(if($tlsrpt){'Présent'}else{'Absent'}); 'Valeur'="$tlsrpt" })
+$mail.Add([PSCustomObject]@{ 'Contrôle'='TLS-RPT'; 'État'=$(if ($tlsrpt) {'Présent'} else {'Absent'}); 'Valeur'="$tlsrpt" })
 $bimi = (DnsTxt "default._bimi.$Domain") | Where-Object { $_ -match 'v=BIMI1' } | Select-Object -First 1
-$mail.Add([PSCustomObject]@{ 'Contrôle'='BIMI'; 'État'=(if($bimi){'Présent'}else{'Absent'}); 'Valeur'="$bimi" })
+$mail.Add([PSCustomObject]@{ 'Contrôle'='BIMI'; 'État'=$(if ($bimi) {'Présent'} else {'Absent'}); 'Valeur'="$bimi" })
 
 # ==========================================================================
 # 3. WHOIS/RDAP domaine + IP & ASN
@@ -147,7 +161,11 @@ Write-Step "RDAP (WHOIS) et informations IP/ASN..."
 $whois = New-Object System.Collections.Generic.List[object]
 try {
     $rd = Invoke-RestMethod -Uri "https://rdap.org/domain/$Domain" -TimeoutSec 15 -ErrorAction Stop
-    $reg = ($rd.entities | Where-Object { $_.roles -contains 'registrar' } | Select-Object -First 1).vcardArray[1] | Where-Object { $_[0] -eq 'fn' } | ForEach-Object { $_[3] }
+    $reg = ''
+    $regEntity = @($rd.entities) | Where-Object { $_.roles -contains 'registrar' } | Select-Object -First 1
+    if ($regEntity -and $regEntity.vcardArray -and $regEntity.vcardArray.Count -ge 2) {
+        $reg = (@($regEntity.vcardArray[1]) | Where-Object { $_[0] -eq 'fn' } | ForEach-Object { $_[3] }) -join ''
+    }
     foreach ($e in @($rd.events)) { $whois.Add([PSCustomObject]@{ 'Champ'="Date : $($e.eventAction)"; 'Valeur'="$($e.eventDate)" }) }
     $whois.Add([PSCustomObject]@{ 'Champ'='Registrar'; 'Valeur'="$reg" })
     $whois.Add([PSCustomObject]@{ 'Champ'='Statuts'; 'Valeur'=(@($rd.status) -join ', ') })
@@ -159,7 +177,7 @@ foreach ($ip in ($ipSet)) {
     $ptr=''; try { $ptr = (Resolve-DnsName -Name $ip -Type PTR -ErrorAction Stop | Select-Object -First 1).NameHost } catch {}
     $org=''; $asn=''; $cc=''
     try { $r = Invoke-RestMethod -Uri "https://rdap.org/ip/$ip" -TimeoutSec 12 -ErrorAction Stop; $org=$r.name; $cc=$r.country
-          $asn = ($r.entities | Where-Object { $_.roles -contains 'registrant' -or $_.handle } | Select-Object -First 1).handle } catch {}
+          $asn = (@($r.entities) | Where-Object { $_.roles -contains 'registrant' -or $_.handle } | Select-Object -First 1).handle } catch {}
     $ipRows.Add([PSCustomObject]@{ 'IP'=$ip; 'Reverse DNS (PTR)'=$ptr; 'Réseau/Org'=$org; 'Handle/ASN'=$asn; 'Pays'=$cc })
 }
 
@@ -169,15 +187,21 @@ foreach ($ip in ($ipSet)) {
 Write-Step "Énumération passive des sous-domaines (crt.sh)..."
 $subs = @()
 try {
-    $ct = Invoke-RestMethod -Uri "https://crt.sh/?q=%25.$Domain&output=json" -TimeoutSec 25 -ErrorAction Stop
-    $subs = @($ct | ForEach-Object { $_.name_value -split "`n" } | ForEach-Object { $_.Trim().TrimStart('*.').ToLower() } | Where-Object { $_ -like "*.$Domain" -or $_ -eq $Domain } | Select-Object -Unique)
+    # crt.sh rejette les requêtes sans User-Agent
+    $ct = Invoke-RestMethod -Uri "https://crt.sh/?q=%25.$Domain&output=json" -TimeoutSec 45 -UserAgent 'Mozilla/5.0 (ExternalDomainRecon)' -ErrorAction Stop
+    $subs = @($ct | ForEach-Object { $_.name_value -split "`n" } |
+                ForEach-Object { $_.Trim().TrimStart('*').TrimStart('.').ToLower() } |
+                Where-Object { $_ -like "*.$Domain" -or $_ -eq $Domain } |
+                Select-Object -Unique)
 } catch { Write-Warning "crt.sh indisponible : $($_.Exception.Message)" }
 $subRows = New-Object System.Collections.Generic.List[object]
+$subTotal = [Math]::Min(@($subs).Count, $MaxSubdomains)
 $i=0
-foreach ($s in ($subs | Select-Object -First $MaxSubdomains)) {
-    $i++; Write-Progress -Activity 'Résolution sous-domaines' -Status "$s ($i/$([Math]::Min($subs.Count,$MaxSubdomains)))" -PercentComplete ([int](($i/[Math]::Max([Math]::Min($subs.Count,$MaxSubdomains),1))*100))
+foreach ($s in (@($subs) | Select-Object -First $MaxSubdomains)) {
+    $i++
+    Write-Progress -Activity 'Résolution sous-domaines' -Status "$s ($i/$subTotal)" -PercentComplete ([int](($i/[Math]::Max($subTotal,1))*100))
     $ips = @((DnsGet $s 'A') | ForEach-Object { $_.IPAddress }) -join ', '
-    $subRows.Add([PSCustomObject]@{ 'Sous-domaine'=$s; 'IP(s)'=$ips; 'Résolu'=(if($ips){'Oui'}else{'Non'}) })
+    $subRows.Add([PSCustomObject]@{ 'Sous-domaine'=$s; 'IP(s)'=$ips; 'Résolu'=$(if ($ips) {'Oui'} else {'Non'}) })
 }
 Write-Progress -Activity 'Résolution sous-domaines' -Completed
 if (@($subs).Count -gt 50) { Add-Finding 'Info' 'Surface' 'Surface d''attaque étendue' "$(@($subs).Count) sous-domaines dans les CT logs" 'Réduire l''exposition ; retirer les sous-domaines obsolètes' }
@@ -185,30 +209,39 @@ if (@($subs).Count -gt 50) { Add-Finding 'Info' 'Surface' 'Surface d''attaque é
 # AXFR (transfert de zone) — non destructif
 Write-Step "Test de transfert de zone (AXFR)..."
 function Test-AXFR { param($NsHost,$Zone)
+    $tc = $null
     try {
         $nsIp = (Resolve-DnsName -Name $NsHost -Type A -ErrorAction Stop | Select-Object -First 1).IPAddress
         if (-not $nsIp) { return $null }
         $tc = New-Object System.Net.Sockets.TcpClient; $iar=$tc.BeginConnect($nsIp,53,$null,$null)
         if (-not $iar.AsyncWaitHandle.WaitOne(2500,$false) -or -not $tc.Connected) { $tc.Close(); return $null }
-        $ns=$tc.GetStream(); $ns.ReadTimeout=4000
+        $stream=$tc.GetStream(); $stream.ReadTimeout=4000
         $q=New-Object System.Collections.Generic.List[byte]
-        $id=Get-Random -Min 1 -Max 65000; $q.Add([byte]($id -shr 8)); $q.Add([byte]($id -band 0xFF))
-        0,0,1,0,0,0,0,0,0,0,0 | ForEach-Object { $q.Add([byte]$_) }   # flags + QD=1 + AN/NS/AR=0
+        $id=Get-Random -Minimum 1 -Maximum 65000; $q.Add([byte]($id -shr 8)); $q.Add([byte]($id -band 0xFF))
+        0,0,0,1,0,0,0,0,0,0 | ForEach-Object { $q.Add([byte]$_) }   # flags(2) + QDCOUNT=1 + AN/NS/AR=0
         foreach ($lbl in $Zone.Split('.')) { $q.Add([byte]$lbl.Length); [Text.Encoding]::ASCII.GetBytes($lbl) | ForEach-Object { $q.Add($_) } }
         $q.Add(0); $q.Add(0); $q.Add(252); $q.Add(0); $q.Add(1)       # QNAME end + QTYPE=AXFR(252) + QCLASS=IN
-        $msg=$q.ToArray(); $len=@([byte]($msg.Length -shr 8),[byte]($msg.Length -band 0xFF))
-        $ns.Write($len,0,2); $ns.Write($msg,0,$msg.Length); $ns.Flush()
-        $hdr=New-Object byte[] 2; $read=$ns.Read($hdr,0,2); if ($read -lt 2) { $tc.Close(); return $null }
-        $rlen=($hdr[0] -shl 8) -bor $hdr[1]; $buf=New-Object byte[] ([Math]::Min($rlen,64)); [void]$ns.Read($buf,0,$buf.Length); $tc.Close()
+        $msg=$q.ToArray(); $len=[byte[]]@([byte]($msg.Length -shr 8),[byte]($msg.Length -band 0xFF))
+        $stream.Write($len,0,2); $stream.Write($msg,0,$msg.Length); $stream.Flush()
+        $hdr=New-Object byte[] 2; $read=$stream.Read($hdr,0,2); if ($read -lt 2) { $tc.Close(); return $null }
+        $rlen=($hdr[0] -shl 8) -bor $hdr[1]
+        if ($rlen -lt 12) { $tc.Close(); return $null }
+        $buf=New-Object byte[] ([Math]::Min($rlen,64))
+        # Read() peut renvoyer moins que demandé : boucler jusqu'à remplir l'en-tête
+        $got=0; while ($got -lt $buf.Length) { $n=$stream.Read($buf,$got,$buf.Length-$got); if ($n -le 0) { break }; $got+=$n }
+        $tc.Close()
+        if ($got -lt 8) { return $null }
         $rcode = $buf[3] -band 0x0F; $ancount = ($buf[6] -shl 8) -bor $buf[7]
-        return [PSCustomObject]@{ NS=$NsHost; Allowed=($rcode -eq 0 -and $ancount -ge 2); AnswerCount=$ancount; RCode=$rcode }
-    } catch { return $null }
+        return [PSCustomObject]@{ NS=$NsHost; Allowed=($rcode -eq 0 -and $ancount -ge 1); AnswerCount=$ancount; RCode=$rcode }
+    } catch { if ($tc) { try { $tc.Close() } catch {} }; return $null }
 }
 $axfrRows = New-Object System.Collections.Generic.List[object]
-foreach ($ns in (@((DnsGet $Domain 'NS') | ForEach-Object { $_.NameHost } | Where-Object { $_ }))) {
-    $res = Test-AXFR $ns $Domain
-    if ($res) { $axfrRows.Add([PSCustomObject]@{ 'Serveur NS'=$res.NS; 'Transfert autorisé'=(if($res.Allowed){'OUI'}else{'Non'}); 'RCode'=$res.RCode; 'Réponses'=$res.AnswerCount })
-        if ($res.Allowed) { Add-Finding 'Élevé' 'DNS' 'Transfert de zone (AXFR) autorisé' "Serveur $ns" 'Restreindre l''AXFR aux serveurs secondaires autorisés' } }
+foreach ($nsHost in (@((DnsGet $Domain 'NS') | ForEach-Object { $_.NameHost } | Where-Object { $_ }))) {
+    $res = Test-AXFR $nsHost $Domain
+    if ($res) {
+        $axfrRows.Add([PSCustomObject]@{ 'Serveur NS'=$res.NS; 'Transfert autorisé'=$(if ($res.Allowed) {'OUI'} else {'Non'}); 'RCode'=$res.RCode; 'Réponses'=$res.AnswerCount })
+        if ($res.Allowed) { Add-Finding 'Élevé' 'DNS' 'Transfert de zone (AXFR) autorisé' "Serveur $nsHost" 'Restreindre l''AXFR aux serveurs secondaires autorisés' }
+    }
 }
 
 # ==========================================================================
@@ -221,25 +254,34 @@ foreach ($hostName in @($Domain,"www.$Domain")) {
     try {
         $resp = Invoke-WebRequest -Uri $url -TimeoutSec 12 -MaximumRedirection 3 -UseBasicParsing -ErrorAction Stop
         $h = $resp.Headers
-        $webRows.Add([PSCustomObject]@{ 'Hôte'=$hostName; 'Code'=$resp.StatusCode; 'Serveur'="$($h['Server'])"; 'HSTS'=(if($h['Strict-Transport-Security']){'Oui'}else{'Non'}); 'CSP'=(if($h['Content-Security-Policy']){'Oui'}else{'Non'}); 'X-Frame-Options'=(if($h['X-Frame-Options']){'Oui'}else{'Non'}); 'X-Content-Type-Options'=(if($h['X-Content-Type-Options']){'Oui'}else{'Non'}) })
+        $webRows.Add([PSCustomObject]@{
+            'Hôte'=$hostName; 'Code'=$resp.StatusCode; 'Serveur'="$($h['Server'])"
+            'HSTS'=$(if ($h['Strict-Transport-Security']) {'Oui'} else {'Non'})
+            'CSP'=$(if ($h['Content-Security-Policy']) {'Oui'} else {'Non'})
+            'X-Frame-Options'=$(if ($h['X-Frame-Options']) {'Oui'} else {'Non'})
+            'X-Content-Type-Options'=$(if ($h['X-Content-Type-Options']) {'Oui'} else {'Non'})
+        })
         if (-not $h['Strict-Transport-Security']) { Add-Finding 'Moyen' 'Web' "HSTS absent ($hostName)" 'Pas d''en-tête Strict-Transport-Security' 'Activer HSTS' }
         if (-not $h['Content-Security-Policy'])   { Add-Finding 'Info' 'Web' "CSP absente ($hostName)" 'Pas de Content-Security-Policy' 'Définir une CSP' }
-        if ($h['Server'] -match '\d')             { Add-Finding 'Info' 'Web' "Bannière serveur exposée ($hostName)" "$($h['Server'])" 'Masquer la version du serveur' }
+        if ("$($h['Server'])" -match '\d')        { Add-Finding 'Info' 'Web' "Bannière serveur exposée ($hostName)" "$($h['Server'])" 'Masquer la version du serveur' }
     } catch { $webRows.Add([PSCustomObject]@{ 'Hôte'=$hostName; 'Code'='N/A'; 'Serveur'="$($_.Exception.Message)"; 'HSTS'='';'CSP'='';'X-Frame-Options'='';'X-Content-Type-Options'='' }) }
     # TLS
+    $tcp = $null; $ssl = $null
     try {
         $tcp = New-Object System.Net.Sockets.TcpClient; $ia=$tcp.BeginConnect($hostName,443,$null,$null)
         if ($ia.AsyncWaitHandle.WaitOne(3000,$false) -and $tcp.Connected) {
-            $ssl = New-Object System.Net.Security.SslStream($tcp.GetStream(),$false,({$true}))
+            # Le callback doit être un vrai délégué, pas un simple scriptblock
+            $cb = [System.Net.Security.RemoteCertificateValidationCallback]{ param($sndr,$cert,$chain,$errors) $true }
+            $ssl = New-Object System.Net.Security.SslStream($tcp.GetStream(),$false,$cb)
             $ssl.AuthenticateAsClient($hostName)
             $proto = "$($ssl.SslProtocol)"; $cert = $ssl.RemoteCertificate
-            $exp=''; $iss=''; if ($cert) { $c2=[Security.Cryptography.X509Certificates.X509Certificate2]$cert; $exp=$c2.NotAfter.ToString('dd-MM-yyyy'); $iss=$c2.Issuer }
+            $exp=''; $iss=''
+            if ($cert) { $c2 = New-Object Security.Cryptography.X509Certificates.X509Certificate2 $cert; $exp=$c2.NotAfter.ToString('dd-MM-yyyy'); $iss=$c2.Issuer }
             $webRows.Add([PSCustomObject]@{ 'Hôte'="$hostName (TLS)"; 'Code'=$proto; 'Serveur'="Cert expire $exp"; 'HSTS'=''; 'CSP'=''; 'X-Frame-Options'=''; 'X-Content-Type-Options'="$iss" })
             if ($proto -match 'Tls11|Tls10|Ssl3|Ssl2') { Add-Finding 'Élevé' 'TLS' "Protocole TLS obsolète ($hostName)" $proto 'Désactiver TLS 1.0/1.1 et SSL' }
-            $ssl.Close()
         }
-        $tcp.Close()
     } catch {}
+    finally { if ($ssl) { try { $ssl.Dispose() } catch {} }; if ($tcp) { try { $tcp.Close() } catch {} } }
 }
 
 # ==========================================================================
@@ -248,14 +290,17 @@ foreach ($hostName in @($Domain,"www.$Domain")) {
 $portRows = New-Object System.Collections.Generic.List[object]
 if ($IncludePortScan) {
     Write-Step "Scan de ports léger (connexion TCP)..."
-    $ports = @{21='FTP';22='SSH';23='Telnet';25='SMTP';53='DNS';80='HTTP';110='POP3';135='RPC';139='NetBIOS';143='IMAP';443='HTTPS';445='SMB';1433='MSSQL';3306='MySQL';3389='RDP';5432='PostgreSQL';5900='VNC';6379='Redis';8080='HTTP-alt';8443='HTTPS-alt';9200='Elasticsearch';27017='MongoDB'}
+    $ports = [ordered]@{}
+    @{21='FTP';22='SSH';23='Telnet';25='SMTP';53='DNS';80='HTTP';110='POP3';135='RPC';139='NetBIOS';143='IMAP';443='HTTPS';445='SMB';1433='MSSQL';3306='MySQL';3389='RDP';5432='PostgreSQL';5900='VNC';6379='Redis';8080='HTTP-alt';8443='HTTPS-alt';9200='Elasticsearch';27017='MongoDB'}.GetEnumerator() |
+        Sort-Object { [int]$_.Key } | ForEach-Object { $ports[[int]$_.Key] = $_.Value }
     $risky = @(21,23,135,139,445,1433,3306,3389,5432,5900,6379,9200,27017)
     foreach ($ip in $ipSet) {
-        foreach ($p in ($ports.Keys | Sort-Object)) {
-            $open=$false; try { $t=New-Object System.Net.Sockets.TcpClient; $a=$t.BeginConnect($ip,[int]$p,$null,$null); if ($a.AsyncWaitHandle.WaitOne(700,$false) -and $t.Connected){$open=$true}; $t.Close() } catch {}
+        foreach ($p in @($ports.Keys)) {
+            $open=$false
+            try { $t=New-Object System.Net.Sockets.TcpClient; $a=$t.BeginConnect($ip,[int]$p,$null,$null); if ($a.AsyncWaitHandle.WaitOne(700,$false) -and $t.Connected){$open=$true}; $t.Close() } catch {}
             if ($open) {
                 $rk = ($risky -contains [int]$p)
-                $portRows.Add([PSCustomObject]@{ 'IP'=$ip; 'Port'=$p; 'Service'=$ports[$p]; 'Sensible'=(if($rk){'Oui'}else{'Non'}) })
+                $portRows.Add([PSCustomObject]@{ 'IP'=$ip; 'Port'=$p; 'Service'=$ports[$p]; 'Sensible'=$(if ($rk) {'Oui'} else {'Non'}) })
                 if ($rk) { Add-Finding 'Élevé' 'Exposition' "Port sensible exposé : $p/$($ports[$p])" "$ip" 'Restreindre/fermer ce port depuis Internet' }
             }
         }
@@ -269,25 +314,30 @@ $crit=@($findings|Where-Object{$_.'Sévérité' -eq 'Critique'}).Count
 $elev=@($findings|Where-Object{$_.'Sévérité' -eq 'Élevé'}).Count
 $moy =@($findings|Where-Object{$_.'Sévérité' -eq 'Moyen'}).Count
 $info=@($findings|Where-Object{$_.'Sévérité' -eq 'Info'}).Count
+$axfrOpen = @($findings | Where-Object { $_.Constat -like '*AXFR*' }).Count -gt 0
 Write-Step ("{0} constat(s) | critiques {1} | élevés {2} | moyens {3}. Verdict DMARC : {4}" -f @($findings).Count,$crit,$elev,$moy,$dmarcVerdict)
 
 Write-Step "Génération Excel : $OutputPath"
+$outDir = Split-Path -Parent $OutputPath
+if ($outDir -and -not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
 if (Test-Path $OutputPath) { Remove-Item $OutputPath -Force }
 $script:excel=$null
 function Add-Sheet { param($Data,$Sheet,$Table)
     if (@($Data).Count -eq 0) { $Data=,([PSCustomObject]@{ Information='Aucun élément' }) }
-    $script:excel = if ($null -eq $script:excel) { $Data | Export-Excel -Path $OutputPath -WorksheetName $Sheet -AutoSize -AutoFilter -FreezeTopRow -BoldTopRow -TableName $Table -TableStyle 'Medium2' -PassThru }
-                    else { $Data | Export-Excel -ExcelPackage $script:excel -WorksheetName $Sheet -AutoSize -AutoFilter -FreezeTopRow -BoldTopRow -TableName $Table -TableStyle 'Medium2' -PassThru }
+    # -AutoFilter est incompatible avec -TableName dans ImportExcel : le tableau
+    # fournit déjà ses propres filtres.
+    $script:excel = if ($null -eq $script:excel) { $Data | Export-Excel -Path $OutputPath -WorksheetName $Sheet -AutoSize -FreezeTopRow -BoldTopRow -TableName $Table -TableStyle 'Medium2' -PassThru }
+                    else { $Data | Export-Excel -ExcelPackage $script:excel -WorksheetName $Sheet -AutoSize -FreezeTopRow -BoldTopRow -TableName $Table -TableStyle 'Medium2' -PassThru }
 }
 $sevOrder = @{ 'Critique'=0;'Élevé'=1;'Moyen'=2;'Info'=3 }
-$findSorted = $findings | Sort-Object @{E={$sevOrder["$($_.'Sévérité')"]}}, 'Catégorie'
+$findSorted = @($findings) | Sort-Object @{Expression={ $sevOrder["$($_.'Sévérité')"] }}, 'Catégorie'
 Add-Sheet $findSorted 'Constats' 'Constats'
 if (@($findings).Count -gt 0) {
     $ws=$script:excel.Workbook.Worksheets['Constats']; $hr=$ws.Dimension.Start.Row
     $rg="A{0}:{1}{2}" -f ($hr+1),[OfficeOpenXml.ExcelCellAddress]::GetColumnLetter($ws.Dimension.End.Column),$ws.Dimension.End.Row
-    Add-ConditionalFormatting -Worksheet $ws -Range $rg -RuleType Expression -ConditionValue ('=$A{0}="Critique"' -f ($hr+1)) -BackgroundColor ([System.Drawing.Color]::FromArgb(255,199,206)) -Bold
-    Add-ConditionalFormatting -Worksheet $ws -Range $rg -RuleType Expression -ConditionValue ('=$A{0}="Élevé"' -f ($hr+1)) -BackgroundColor ([System.Drawing.Color]::FromArgb(255,199,206))
-    Add-ConditionalFormatting -Worksheet $ws -Range $rg -RuleType Expression -ConditionValue ('=$A{0}="Moyen"' -f ($hr+1)) -BackgroundColor ([System.Drawing.Color]::FromArgb(255,235,156))
+    Add-ConditionalFormatting -Worksheet $ws -Address $rg -RuleType Expression -ConditionValue ('=$A{0}="Critique"' -f ($hr+1)) -BackgroundColor ([System.Drawing.Color]::FromArgb(255,199,206)) -Bold
+    Add-ConditionalFormatting -Worksheet $ws -Address $rg -RuleType Expression -ConditionValue ('=$A{0}="Élevé"' -f ($hr+1)) -BackgroundColor ([System.Drawing.Color]::FromArgb(255,199,206))
+    Add-ConditionalFormatting -Worksheet $ws -Address $rg -RuleType Expression -ConditionValue ('=$A{0}="Moyen"' -f ($hr+1)) -BackgroundColor ([System.Drawing.Color]::FromArgb(255,235,156))
 }
 Add-Sheet $mail    'Sécurité e-mail' 'SecuMail'
 Add-Sheet $dnsRows 'DNS' 'DNS'
@@ -305,25 +355,33 @@ $wsK.Cells['B2'].Style.Font.Size=16; $wsK.Cells['B2'].Style.Font.Bold=$true; $ws
 $wsK.Cells['B3'].Value = ("Date : {0}" -f (Get-Date -Format 'dd-MM-yyyy HH:mm'))
 $wsK.Cells['B4'].Value = ("Auteur : {0}  |  Analyse PASSIVE, non intrusive" -f $Author)
 $kpis = @(
-    @('Verdict DMARC / anti-usurpation', $dmarcVerdict, (if($dmarcVerdict -like 'Conforme*'){'green'}elseif($dmarcVerdict -like 'Partiel*'){'orange'}else{'red'})),
-    @('DNSSEC', (if($dnssec){'Signé'}else{'Non signé'}), (if($dnssec){'green'}else{'orange'})),
-    @('Constats critiques', $crit, 'red'),
-    @('Constats élevés', $elev, 'red'),
-    @('Constats moyens', $moy, 'orange'),
-    @('Constats info', $info, $null),
-    @('Adresses IP découvertes', @($ipRows).Count, $null),
-    @('Sous-domaines (CT logs)', @($subs).Count, $null),
-    @('Transfert de zone (AXFR) autorisé', (if(@($findings|Where-Object{$_.Constat -like '*AXFR*'}).Count -gt 0){'OUI'}else{'Non'}), (if(@($findings|Where-Object{$_.Constat -like '*AXFR*'}).Count -gt 0){'red'}else{'green'}))
+    ,@('Verdict DMARC / anti-usurpation', $dmarcVerdict, $(if ($dmarcVerdict -like 'Conforme*') {'green'} elseif ($dmarcVerdict -like 'Partiel*') {'orange'} else {'red'}))
+    ,@('DNSSEC', $(if ($dnssec) {'Signé'} else {'Non signé'}), $(if ($dnssec) {'green'} else {'orange'}))
+    ,@('Constats critiques', $crit, 'red')
+    ,@('Constats élevés', $elev, 'red')
+    ,@('Constats moyens', $moy, 'orange')
+    ,@('Constats info', $info, $null)
+    ,@('Adresses IP découvertes', @($ipRows).Count, $null)
+    ,@('Sous-domaines (CT logs)', @($subs).Count, $null)
+    ,@('Transfert de zone (AXFR) autorisé', $(if ($axfrOpen) {'OUI'} else {'Non'}), $(if ($axfrOpen) {'red'} else {'green'}))
 )
-if ($IncludePortScan) { $kpis += ,@('Ports sensibles exposés', @($findings|Where-Object{$_.Catégorie -eq 'Exposition'}).Count, 'red') }
+if ($IncludePortScan) { $kpis += ,@('Ports sensibles exposés', @($findings|Where-Object{$_.'Catégorie' -eq 'Exposition'}).Count, 'red') }
 $r=7; $wsK.Cells["B$r"].Value='Indicateur'; $wsK.Cells["C$r"].Value='Valeur'
-$wsK.Cells["B$r:C$r"].Style.Font.Bold=$true
-$wsK.Cells["B$r:C$r"].Style.Fill.PatternType=[OfficeOpenXml.Style.ExcelFillStyle]::Solid
-$wsK.Cells["B$r:C$r"].Style.Fill.BackgroundColor.SetColor([System.Drawing.Color]::FromArgb(68,114,196))
-$wsK.Cells["B$r:C$r"].Style.Font.Color.SetColor([System.Drawing.Color]::White)
-foreach ($k in $kpis) { $r++; $wsK.Cells["B$r"].Value=$k[0]; $wsK.Cells["C$r"].Value=$k[1]
-    $col=$null; switch($k[2]){'red'{$col=[System.Drawing.Color]::FromArgb(255,199,206)}'orange'{$col=[System.Drawing.Color]::FromArgb(255,235,156)}'green'{$col=[System.Drawing.Color]::FromArgb(198,239,206)}}
-    if ($col) { $wsK.Cells["C$r"].Style.Fill.PatternType=[OfficeOpenXml.Style.ExcelFillStyle]::Solid; $wsK.Cells["C$r"].Style.Fill.BackgroundColor.SetColor($col); $wsK.Cells["C$r"].Style.Font.Bold=$true } }
+$wsK.Cells["B$r`:C$r"].Style.Font.Bold=$true
+$wsK.Cells["B$r`:C$r"].Style.Fill.PatternType=[OfficeOpenXml.Style.ExcelFillStyle]::Solid
+$wsK.Cells["B$r`:C$r"].Style.Fill.BackgroundColor.SetColor([System.Drawing.Color]::FromArgb(68,114,196))
+$wsK.Cells["B$r`:C$r"].Style.Font.Color.SetColor([System.Drawing.Color]::White)
+foreach ($k in $kpis) {
+    $r++
+    $wsK.Cells["B$r"].Value=$k[0]; $wsK.Cells["C$r"].Value=$k[1]
+    $col=$null
+    switch ($k[2]) {
+        'red'    { $col=[System.Drawing.Color]::FromArgb(255,199,206) }
+        'orange' { $col=[System.Drawing.Color]::FromArgb(255,235,156) }
+        'green'  { $col=[System.Drawing.Color]::FromArgb(198,239,206) }
+    }
+    if ($col) { $wsK.Cells["C$r"].Style.Fill.PatternType=[OfficeOpenXml.Style.ExcelFillStyle]::Solid; $wsK.Cells["C$r"].Style.Fill.BackgroundColor.SetColor($col); $wsK.Cells["C$r"].Style.Font.Bold=$true }
+}
 $wsK.Column(2).Width=40; $wsK.Column(3).Width=34
 Close-ExcelPackage $excel
 Write-Host ("`n[OK] Rapport généré : {0}" -f $OutputPath) -ForegroundColor Green
